@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+from itertools import permutations
 from pathlib import Path
 
 from cli_anything.zotero.core import discovery, library
@@ -155,6 +156,19 @@ class LibraryReportTests(unittest.TestCase):
         grouped = {i["key"] for g in library.find_duplicates(self.records)["groups"] for i in g["items"]}
         self.assertFalse(grouped & {"LIBT0029", "LIBT0030"})
 
+    def test_title_cannot_bridge_two_dois_through_an_arxiv_match(self):
+        records = [
+            {"key": "A", "title": "A shared paper title", "typeName": "preprint", "fields": {"DOI": "10.1/a"}},
+            {"key": "B", "title": "A shared paper title", "typeName": "preprint", "fields": {"extra": "arXiv:2401.12345"}},
+            {"key": "C", "title": "A different title", "typeName": "preprint",
+             "fields": {"DOI": "10.1/b", "url": "https://arxiv.org/abs/2401.12345"}},
+        ]
+        for order in permutations(records):
+            with self.subTest(order=[item["key"] for item in order]):
+                groups = library.find_duplicates(list(order))["groups"]
+                self.assertEqual([{item["key"] for item in group["items"]} for group in groups], [{"B", "C"}])
+                self.assertEqual(groups[0]["reasons"], ["arxiv"])
+
     def test_item_without_doi_still_matches_by_title(self):
         report = library.find_duplicates(self.records)
         group = next(g for g in report["groups"] if "LIBT0031" in {i["key"] for i in g["items"]})
@@ -190,9 +204,13 @@ class LibraryReportTests(unittest.TestCase):
         self.assertEqual(missing["LIBT0024"], ["publisher"])
         self.assertNotIn("LIBT0028", missing)
 
-    def test_audit_always_requires_a_title(self):
+    def test_audit_requires_title_by_default_and_respects_explicit_fields(self):
         item = {"key": "X", "title": "  ", "typeName": "journalArticle", "fields": {}, "creators": [], "tags": []}
-        self.assertIn("title", library.audit_metadata([item], ("date",))["items"][0]["missing"])
+        self.assertIn("title", library.audit_metadata([item])["items"][0]["missing"])
+        self.assertEqual(library.audit_metadata([item], ("date",))["items"][0]["missing"], ["date"])
+        report = library.audit_metadata([item], ("date", "title", "title", "date"))
+        self.assertEqual(report["items"][0]["missing"], ["date", "title"])
+        self.assertEqual(report["missing_by_field"], {"date": 1, "title": 1})
 
     # -- snapshot -----------------------------------------------------------
 
