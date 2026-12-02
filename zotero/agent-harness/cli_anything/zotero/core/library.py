@@ -28,9 +28,9 @@ CSV_COLUMNS = ("key", "itemType", "title", "creators", "date", "DOI", "url", "pu
 MIN_TITLE_LENGTH = 12  # shorter normalized titles ("Introduction") match too many unrelated items
 FORMULA_PREFIXES = ("=", "+", "-", "@", chr(9), chr(13))  # spreadsheets run cells that start with these
 
+_ARXIV_ID = r"(\d{4}\.\d{4,5}|[a-z-]+(?:\.[a-z]{2})?/\d{7})(?:v\d+)?"
 _ARXIV = re.compile(
-    r"(?:arxiv(?:\.org/(?:abs|pdf)/|:)\s*|10\.48550/arxiv\.)"
-    r"(\d{4}\.\d{4,5}|[a-z-]+(?:\.[a-z]{2})?/\d{7})(?:v\d+)?",
+    r"(?:arxiv(?:\.org/(?:abs|pdf)/|:)\s*|10\.48550/arxiv\.)" + _ARXIV_ID,
     re.IGNORECASE,
 )
 
@@ -50,6 +50,11 @@ def normalize_doi(value: str) -> str:
 def arxiv_id(fields: dict[str, Any]) -> str:
     for name in ("url", "extra", "archiveID", "DOI", "publicationTitle", "repository"):
         match = _ARXIV.search(str(fields.get(name) or ""))
+        if match:
+            return match.group(1).lower()
+    if str(fields.get("repository") or "").strip().casefold() == "arxiv":
+        archive_id = str(fields.get("archiveID") or "").strip()
+        match = re.fullmatch(_ARXIV_ID, archive_id, re.IGNORECASE)
         if match:
             return match.group(1).lower()
     return ""

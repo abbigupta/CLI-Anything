@@ -672,9 +672,11 @@ def library_export(ctx: click.Context, fmt: str, output_path: str | None, force:
     data_dir = current_runtime(ctx).environment.data_dir
     if data_dir is not None and Path(data_dir).resolve() in target.resolve().parents:
         raise click.ClickException("Refusing to write inside the Zotero data directory; choose another --output.")
-    if target.exists() and not force:
-        raise click.ClickException(f"{output_path} exists. Pass --force to overwrite it.")
-    target.write_text(text, encoding="utf-8", newline="")
+    try:
+        with target.open("w" if force else "x", encoding="utf-8", newline="") as output:
+            output.write(text)
+    except FileExistsError:
+        raise click.ClickException(f"{output_path} exists. Pass --force to overwrite it.") from None
     emit(ctx, {"written": str(target), "format": fmt, "items": len(data["items"])})
     return 0
 
