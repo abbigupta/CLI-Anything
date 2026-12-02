@@ -10,11 +10,16 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+from itertools import permutations
 from pathlib import Path
+from unittest import mock
+
+from click.testing import CliRunner
 
 from cli_anything.zotero.core import discovery, library
 from cli_anything.zotero.tests._helpers import create_sample_environment
 from cli_anything.zotero.tests.test_cli_entrypoint import REPO_ROOT, resolve_cli, uses_module_fallback
+from cli_anything.zotero.zotero_cli import cli
 
 
 def add_item(conn, item_id, key, type_id, fields, creators=(), tags=(), collection_id=None):
@@ -64,6 +69,8 @@ class LibraryReportTests(unittest.TestCase):
                       "DOI": "https://doi.org/10.5555/3295222.3295349"})
             add_item(conn, 22, "LIBT0022", 5, {"title": "Some Preprint Title Here", "url": "https://arxiv.org/abs/1706.03762v5"})
             add_item(conn, 23, "LIBT0023", 5, {"title": "A Totally Different Title", "extra": "arXiv: 1706.03762"})
+            add_item(conn, 35, "LIBT0035", 5, {"title": "Preprint with archive metadata",
+                                              "repository": "arXiv", "archiveID": "1706.03762v3"})
             add_item(conn, 24, "LIBT0024", 1, {"title": "Lonely paper title"})
             add_item(conn, 25, "LIBT0025", 1, {"title": "Lonely paper title"})
             conn.execute("INSERT INTO deletedItems VALUES (25, '2026-01-03')")
@@ -126,6 +133,10 @@ class LibraryReportTests(unittest.TestCase):
                  ({"extra": "arXiv: 2101.00001"}, "2101.00001"),
                  ({"DOI": "10.48550/arXiv.1706.03762"}, "1706.03762"),
                  ({"url": "https://arxiv.org/abs/hep-th/9901001"}, "hep-th/9901001"),
+                 ({"repository": " ARXIV ", "archiveID": " math.GT/0309136v2 "}, "math.gt/0309136"),
+                 ({"repository": "Zenodo", "archiveID": "1706.03762v5"}, ""),
+                 ({"archiveID": "1706.03762v5"}, ""),
+                 ({"repository": "arXiv", "archiveID": "1706.03762v5 extra"}, ""),
                  ({"url": "https://example.com/paper"}, ""), ({}, "")]
         for fields, expected in cases:
             self.assertEqual(library.arxiv_id(fields), expected, fields)
@@ -141,10 +152,10 @@ class LibraryReportTests(unittest.TestCase):
         group = next(g for g in report["groups"] if {i["key"] for i in g["items"]} >= {"LIBT0020", "LIBT0021"})
         self.assertEqual(group["reasons"], ["doi", "title"])
 
-    def test_duplicates_group_by_arxiv_id_across_url_and_extra(self):
+    def test_duplicates_group_by_arxiv_id_across_url_extra_and_archive_id(self):
         report = library.find_duplicates(self.records)
         group = next(g for g in report["groups"] if "LIBT0022" in {i["key"] for i in g["items"]})
-        self.assertEqual({i["key"] for i in group["items"]}, {"LIBT0022", "LIBT0023"})
+        self.assertEqual({i["key"] for i in group["items"]}, {"LIBT0022", "LIBT0023", "LIBT0035"})
         self.assertEqual(group["reasons"], ["arxiv"])
 
     def test_short_titles_and_trashed_items_never_form_groups(self):
@@ -154,6 +165,19 @@ class LibraryReportTests(unittest.TestCase):
     def test_different_dois_are_not_duplicates_however_alike_the_titles(self):
         grouped = {i["key"] for g in library.find_duplicates(self.records)["groups"] for i in g["items"]}
         self.assertFalse(grouped & {"LIBT0029", "LIBT0030"})
+
+    def test_title_cannot_bridge_two_dois_through_an_arxiv_match(self):
+        records = [
+            {"key": "A", "title": "A shared paper title", "typeName": "preprint", "fields": {"DOI": "10.1/a"}},
+            {"key": "B", "title": "A shared paper title", "typeName": "preprint", "fields": {"extra": "arXiv:2401.12345"}},
+            {"key": "C", "title": "A different title", "typeName": "preprint",
+             "fields": {"DOI": "10.1/b", "url": "https://arxiv.org/abs/2401.12345"}},
+        ]
+        for order in permutations(records):
+            with self.subTest(order=[item["key"] for item in order]):
+                groups = library.find_duplicates(list(order))["groups"]
+                self.assertEqual([{item["key"] for item in group["items"]} for group in groups], [{"B", "C"}])
+                self.assertEqual(groups[0]["reasons"], ["arxiv"])
 
     def test_item_without_doi_still_matches_by_title(self):
         report = library.find_duplicates(self.records)
@@ -190,9 +214,13 @@ class LibraryReportTests(unittest.TestCase):
         self.assertEqual(missing["LIBT0024"], ["publisher"])
         self.assertNotIn("LIBT0028", missing)
 
-    def test_audit_always_requires_a_title(self):
+    def test_audit_requires_title_by_default_and_respects_explicit_fields(self):
         item = {"key": "X", "title": "  ", "typeName": "journalArticle", "fields": {}, "creators": [], "tags": []}
-        self.assertIn("title", library.audit_metadata([item], ("date",))["items"][0]["missing"])
+        self.assertIn("title", library.audit_metadata([item])["items"][0]["missing"])
+        self.assertEqual(library.audit_metadata([item], ("date",))["items"][0]["missing"], ["date"])
+        report = library.audit_metadata([item], ("date", "title", "title", "date"))
+        self.assertEqual(report["items"][0]["missing"], ["date", "title"])
+        self.assertEqual(report["missing_by_field"], {"date": 1, "title": 1})
 
     # -- snapshot -----------------------------------------------------------
 
@@ -238,7 +266,7 @@ class LibraryCliTests(unittest.TestCase):
         finally:
             conn.close()
 
-    def run_cli(self, args):
+    def cli_env(self):
         env = os.environ.copy()
         if uses_module_fallback(self.CLI_BASE):
             env["PYTHONPATH"] = str(REPO_ROOT / "zotero" / "agent-harness") + os.pathsep + env.get("PYTHONPATH", "")
@@ -246,7 +274,10 @@ class LibraryCliTests(unittest.TestCase):
                     "ZOTERO_DATA_DIR": str(self.env_paths["data_dir"]),
                     "ZOTERO_EXECUTABLE": str(self.env_paths["executable"]),
                     "CLI_ANYTHING_ZOTERO_STATE_DIR": str(Path(self.tmp.name) / "state")})
-        return subprocess.run(self.CLI_BASE + args, capture_output=True, text=True, encoding="utf-8", env=env)
+        return env
+
+    def run_cli(self, args):
+        return subprocess.run(self.CLI_BASE + args, capture_output=True, text=True, encoding="utf-8", env=self.cli_env())
 
     def test_help_lists_library_group(self):
         result = self.run_cli(["--help"])
@@ -299,6 +330,23 @@ class LibraryCliTests(unittest.TestCase):
         self.assertIn("--force", again.stderr)
         forced = self.run_cli(["--backend", "sqlite", "library", "export", "--output", str(target), "--force"])
         self.assertEqual(forced.returncode, 0, msg=forced.stderr)
+
+    def test_export_preserves_file_created_by_a_competing_writer(self):
+        target = Path(self.tmp.name) / "snapshot.json"
+        original_open = Path.open
+
+        def open_after_competitor(path, mode="r", *args, **kwargs):
+            if path == target and mode in ("w", "x"):
+                with original_open(target, "xb") as competitor:
+                    competitor.write(b"winning export")
+            return original_open(path, mode, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", open_after_competitor):
+            result = CliRunner().invoke(cli, ["--backend", "sqlite", "library", "export", "--output", str(target)],
+                                        env=self.cli_env())
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn("--force", result.output)
+        self.assertEqual(target.read_bytes(), b"winning export")
 
 
 if __name__ == "__main__":

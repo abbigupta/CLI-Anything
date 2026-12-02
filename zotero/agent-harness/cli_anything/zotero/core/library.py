@@ -28,9 +28,9 @@ CSV_COLUMNS = ("key", "itemType", "title", "creators", "date", "DOI", "url", "pu
 MIN_TITLE_LENGTH = 12  # shorter normalized titles ("Introduction") match too many unrelated items
 FORMULA_PREFIXES = ("=", "+", "-", "@", chr(9), chr(13))  # spreadsheets run cells that start with these
 
+_ARXIV_ID = r"(\d{4}\.\d{4,5}|[a-z-]+(?:\.[a-z]{2})?/\d{7})(?:v\d+)?"
 _ARXIV = re.compile(
-    r"(?:arxiv(?:\.org/(?:abs|pdf)/|:)\s*|10\.48550/arxiv\.)"
-    r"(\d{4}\.\d{4,5}|[a-z-]+(?:\.[a-z]{2})?/\d{7})(?:v\d+)?",
+    r"(?:arxiv(?:\.org/(?:abs|pdf)/|:)\s*|10\.48550/arxiv\.)" + _ARXIV_ID,
     re.IGNORECASE,
 )
 
@@ -52,6 +52,11 @@ def arxiv_id(fields: dict[str, Any]) -> str:
         match = _ARXIV.search(str(fields.get(name) or ""))
         if match:
             return match.group(1).lower()
+    if str(fields.get("repository") or "").strip().casefold() == "arxiv":
+        archive_id = str(fields.get("archiveID") or "").strip()
+        match = re.fullmatch(_ARXIV_ID, archive_id, re.IGNORECASE)
+        if match:
+            return match.group(1).lower()
     return ""
 
 
@@ -64,26 +69,6 @@ def _summary(item: dict[str, Any]) -> dict[str, Any]:
     fields = item["fields"]
     return {"key": item["key"], "title": item["title"], "itemType": item["typeName"],
             "date": fields.get("date", ""), "DOI": fields.get("DOI", "")}
-
-
-def _compatible_clusters(keys: list[str], doi_of: dict[str, str]) -> list[list[str]]:
-    """Split items that share a title into clusters that never mix two different DOIs.
-
-    Two items with different non-empty DOIs are different works (parts, editions), however alike
-    their titles are. An item without a DOI joins the first cluster.
-    """
-    clusters: list[tuple[set[str], list[str]]] = []
-    for key in keys:
-        doi = doi_of[key]
-        for dois, members in clusters:
-            if not doi or not dois or doi in dois:
-                members.append(key)
-                if doi:
-                    dois.add(doi)
-                break
-        else:
-            clusters.append(({doi} if doi else set(), [key]))
-    return [members for _, members in clusters]
 
 
 def find_duplicates(items: list[dict[str, Any]]) -> dict[str, Any]:
@@ -100,30 +85,47 @@ def find_duplicates(items: list[dict[str, Any]]) -> dict[str, Any]:
         return k
 
     signals: dict[tuple[str, str], list[str]] = {}
+    titles: dict[str, list[str]] = {}
     for item in items:
         fields = item["fields"]
-        for reason, value in (("doi", normalize_doi(fields.get("DOI", ""))), ("arxiv", arxiv_id(fields)),
-                              ("title", normalize_title(item["title"]))):
+        for reason, value in (("doi", normalize_doi(fields.get("DOI", ""))), ("arxiv", arxiv_id(fields))):
             if value:
                 signals.setdefault((reason, value), []).append(item["key"])
-    doi_of = {i["key"]: normalize_doi(i["fields"].get("DOI", "")) for i in items}
+        title = normalize_title(item["title"])
+        if title:
+            titles.setdefault(title, []).append(item["key"])
     reasons: dict[str, set[str]] = {}
 
     def link(keys: list[str], reason: str) -> None:
+        if len(keys) < 2:
+            return
+        leader = root(keys[0])
         for k in keys[1:]:
-            parent[root(k)] = root(keys[0])
+            parent[root(k)] = leader
         for k in keys:
             reasons.setdefault(k, set()).add(reason)
 
     for (reason, _), keys in signals.items():
+        link(keys, reason)
+
+    # After DOI and arXiv matches, distinct DOI-bearing components have disjoint DOIs.
+    doi_roots = {root(keys[0]) for (reason, _), keys in signals.items() if reason == "doi"}
+    for keys in titles.values():
         if len(keys) < 2:
             continue
-        if reason == "title":
-            for cluster in _compatible_clusters(keys, doi_of):
-                if len(cluster) > 1:
-                    link(cluster, reason)
-        else:
-            link(keys, reason)
+        by_root: dict[str, list[str]] = {}
+        without_doi = []
+        for key in keys:
+            group = root(key)
+            if group in doi_roots:
+                by_root.setdefault(group, []).append(key)
+            else:
+                without_doi.append(key)
+        # Keep the first compatible group's DOI-bearing root when attaching DOI-less components.
+        clusters = list(by_root.values()) or [[]]
+        clusters[0].extend(without_doi)
+        for cluster in clusters:
+            link(cluster, "title")
     groups: dict[str, list[dict[str, Any]]] = {}
     for item in items:
         if item["key"] in reasons:
@@ -154,8 +156,9 @@ def audit_metadata(items: list[dict[str, Any]], require: tuple[str, ...] | None 
     """Report items missing fields. `require` overrides the per-item-type defaults for every item."""
     incomplete = []
     by_field: dict[str, int] = {}
+    requested = tuple(dict.fromkeys(require or ()))
     for item in items:
-        needed = ("title",) + (require if require else REQUIRED_FIELDS.get(item["typeName"], DEFAULT_REQUIRED))
+        needed = requested or ("title", *REQUIRED_FIELDS.get(item["typeName"], DEFAULT_REQUIRED))
         missing = _missing(item, needed)
         if missing:
             incomplete.append({**_summary(item), "missing": missing})

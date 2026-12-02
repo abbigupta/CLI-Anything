@@ -4,6 +4,7 @@
 
 | File | Focus | Coverage |
 |---|---|---|
+| `test_library.py` | Library reports, transitive DOI conflicts, bare arXiv archive IDs, explicit audit fields, export formats and concurrent output creation | SQLite fixtures and CLI commands |
 | `test_core.py` | Path discovery, SQLite inspection, library-aware resolution, note/context/analyze helpers, experimental SQLite writes | Unit + mocked HTTP |
 | `test_cli_entrypoint.py` | CLI help, REPL entry, subprocess behavior, fake connector/Local API/OpenAI flows, group-library routing | Installed/subprocess behavior |
 | `test_agent_harness.py` | Packaging, harness structure, skill generation | Packaging integrity |
